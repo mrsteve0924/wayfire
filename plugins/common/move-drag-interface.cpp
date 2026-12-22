@@ -9,6 +9,7 @@
 #include <cmath>
 #include <wayfire/view-transform.hpp>
 #include <wayfire/util/duration.hpp>
+#include <wayfire/util.hpp>
 #include <wayfire/nonstd/wlroots-full.hpp>
 #include <wayfire/window-manager.hpp>
 #include <wayfire/nonstd/reverse.hpp>
@@ -198,26 +199,42 @@ class dragged_view_node_t : public wf::scene::node_t
         wf::output_t *shown_on = nullptr;
         std::weak_ptr<dragged_view_node_t> self;
         std::unique_ptr<wf::scene::render_instance_manager_t> children_manager;
+        std::vector<wf::scene::node_ptr> rendered_views;
+        wf::wl_idle_call idle_update_views;
 
-        wf::signal::connection_t<scene::node_damage_signal> on_node_damage =
-            [=] (scene::node_damage_signal *data)
+        wf::signal::connection_t<scene::node_update_signal> on_view_update =
+            [=] (scene::node_update_signal *data)
         {
-            push_damage(data->region);
+            if (data->flags & scene::update_flag::GEOMETRY)
+            {
+                // Keep watching geometry even when this output has no child instances.
+                push_damage(last_bbox);
+                last_bbox = this->self.lock()->get_bounding_box();
+                push_damage(last_bbox);
+                idle_update_views.run_once([=] () { update_rendered_views(); });
+            }
         };
 
-      public:
-        dragged_view_render_instance_t(std::shared_ptr<dragged_view_node_t> self,
-            wf::scene::damage_callback push_damage, wf::output_t *shown_on)
+        void update_rendered_views()
         {
-            this->self = self;
-            this->push_damage = push_damage;
-
             std::vector<wf::scene::node_ptr> all_rendered;
-            for (auto& view : self->views)
+            for (auto& view : self.lock()->views)
             {
-                all_rendered.push_back(view.view->get_transformed_node());
+                auto node = view.view->get_transformed_node();
+                if (!shown_on || (node->get_bounding_box() & shown_on->get_layout_geometry()))
+                {
+                    all_rendered.push_back(node);
+                }
             }
 
+            if (children_manager && (all_rendered == rendered_views))
+            {
+                return;
+            }
+
+            // Surface instances send output-enter events. Only create them on outputs
+            // overlapped by the view, otherwise dragging selects an unrelated output's scale.
+            rendered_views = all_rendered;
             auto push_damage_child = [=] (wf::regionf_t child_damage)
             {
                 push_damage(last_bbox);
@@ -225,7 +242,6 @@ class dragged_view_node_t : public wf::scene::node_t
                 push_damage(last_bbox);
             };
 
-            this->shown_on = shown_on;
             this->children_manager = std::make_unique<wf::scene::render_instance_manager_t>(all_rendered,
                 push_damage_child,
                 shown_on);
@@ -235,6 +251,23 @@ class dragged_view_node_t : public wf::scene::node_t
                     2.0 * BIG_NUMBER,
                     2.0 * BIG_NUMBER}};
             children_manager->set_visibility_region(big_region);
+        }
+
+      public:
+        dragged_view_render_instance_t(std::shared_ptr<dragged_view_node_t> self,
+            wf::scene::damage_callback push_damage, wf::output_t *shown_on)
+        {
+            this->self = self;
+            this->push_damage = push_damage;
+            this->shown_on = shown_on;
+            last_bbox = self->get_bounding_box();
+
+            for (auto& view : self->views)
+            {
+                view.view->get_transformed_node()->connect(&on_view_update);
+            }
+
+            update_rendered_views();
         }
 
         void schedule_instructions(std::vector<scene::render_instruction_t>& instructions,
